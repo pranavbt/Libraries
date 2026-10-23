@@ -63,6 +63,10 @@ function Bot.new(params: Types.BotParams): Types.Bot
 		params.tickInterval == nil or (type(params.tickInterval) == "number" and params.tickInterval > 0),
 		"Bots.Bot.new: tickInterval must be a positive number when set"
 	)
+	assert(
+		params.onStep == nil or type(params.onStep) == "function",
+		"Bots.Bot.new: onStep must be a function when set"
+	)
 
 	nextId += 1
 	local id = params.id or `bot_{nextId}`
@@ -73,6 +77,7 @@ function Bot.new(params: Types.BotParams): Types.Bot
 	bot.goals = params.goals
 	bot.group = params.group
 	bot.tickInterval = params.tickInterval
+	bot.onStep = params.onStep
 	bot.planner = Planner.newState()
 	bot.blackboard = Blackboard.new(id, params.values, bot)
 

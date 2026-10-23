@@ -49,6 +49,16 @@
 -- goal's verdict plus the bar a challenger must clear, regardless of whether
 -- tracing is on. Both are debugging tools: when TRACE_DECISIONS is 0 (the
 -- default) nothing is recorded and nothing allocates.
+--
+-- ONSTEP. bot.onStep(bot, now, previous), when set, is called once per step,
+-- first thing after lastSteppedAt is stamped: `now` is the step's time,
+-- `previous` the bot's last step's, whatever step that was (nil on its first).
+-- It is how a host watches a fleet's think rate as it happens instead of
+-- scanning every bot's lastSteppedAt each frame. It runs BEFORE the step's
+-- decision, so a step that a throwing canRun/score ends is still announced;
+-- read the decision after the step if you need it. Like every hook it must not
+-- yield; an error in it is warned and the step goes on. (Re-entry is refused by
+-- Brain before the planner is reached: a direct Planner.step bypasses that.)
 
 local Rng = require(script.Parent.Rng)
 local Types = require(script.Parent.Types)
@@ -301,8 +311,20 @@ end
 -- hand actions the true seconds elapsed since THEIR bot last stepped.
 function Planner.step(bot: Types.Bot, now: number, tunables: Types.PlannerTunables)
 	local state = bot.planner
-	local dt = if state.lastSteppedAt then now - state.lastSteppedAt else 0
+	local previous = state.lastSteppedAt
+	local dt = if previous then now - previous else 0
 	state.lastSteppedAt = now
+
+	-- Announce the step BEFORE its work, so every stamp of lastSteppedAt is
+	-- announced -- even a step a throwing canRun/score ends below. A throwing
+	-- onStep is warned and the step goes on (see ONSTEP in the header).
+	local onStep = bot.onStep
+	if onStep then
+		local ok, err = xpcall(onStep, debug.traceback, bot, now, previous)
+		if not ok then
+			warn(`[Bots] bot "{bot.id}" errored in onStep:\n{err}`)
+		end
+	end
 
 	if state.current then
 		advance(bot, now, dt, tunables)

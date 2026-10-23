@@ -471,6 +471,33 @@ self-argument mistake — but it is worth knowing when sizing a very large fleet
 work exists across more frames. If `Brain.stats().deferred` is non-zero frame
 after frame, reach for the former first.
 
+### Watching steps: `onStep`
+
+To watch how often bots actually think (a governor that refuses new work while
+decisions come too slowly, a per-bot rate meter), give a bot `onStep` instead of
+scanning every bot's `planner.lastSteppedAt` every frame:
+
+```lua
+local stepped = {}   -- bots that thought since the meter last looked
+local function onStep(bot, now, previous)
+    stepped[bot] = true                       -- or keep `now - previous` as it happens
+end
+local guard = Bots.Bot.new({ goals = goals, onStep = onStep })
+```
+
+It is called once per planner step, whatever started it (the frame drain,
+`tick`, `stimulate`, `stimulateGroup`, or your own `Planner.step`): `now` is the
+step's time, `previous` the bot's last step's (nil on its first) -- whatever
+step that was, so two steps in one frame (a stimulate and the drain) give a
+`previous` from that same frame. It runs first in the step, right after
+`lastSteppedAt` is stamped and BEFORE the decision, so even a step that a
+throwing `canRun` / `score` ends is announced; read the decision after the step
+if you need it. A step that never reaches the planner calls nothing: Brain
+refuses a re-entry (the bot's last step still suspended) and skips a bot whose
+personal sensors threw. That guard is Brain's, so a `Planner.step` you call
+yourself bypasses it. `onStep` is assignable any time (`bot.onStep = fn`, nil to
+stop), must not yield, and an error in it is warned and the step goes on.
+
 ---
 
 ## API summary
@@ -499,7 +526,7 @@ Bots.Action.new(spec)               -- same for actions
 Bots.Goal.validate(goal, label) / Bots.Action.validate(action, label)   -- the raw gates, reused by Bot.new
 
 -- Bot
-local bot = Bots.Bot.new({ id?, body?, goals, group?, values?, sensors?, tickInterval? })
+local bot = Bots.Bot.new({ id?, body?, goals, group?, values?, sensors?, tickInterval?, onStep? })
 bot:get(key) / bot:set(key, value)  -- fallthrough read / personal write
 bot:getFact(key) / bot:setFact(key, value, ttl?, confidence?)   -- working memory (fallthrough read)
 bot:stimulate(values?, now?)        -- react NOW (see above; `now` for simulated clocks)
@@ -509,7 +536,7 @@ bot:trace()                         -- recorded decisions, newest first (TRACE_D
 bot:explain()                       -- live per-goal verdicts + the bar a challenger must clear
 bot:abandonGoal()                   -- drop everything (exits action as Interrupted)
 bot:destroy()                       -- abandon + unregister
-bot.body / bot.blackboard / bot.group / bot.tickInterval   -- yours to use
+bot.body / bot.blackboard / bot.group / bot.tickInterval / bot.onStep   -- yours to use
 
 -- Blackboard
 Bots.Blackboard.new(name, initialValues?, owner?)

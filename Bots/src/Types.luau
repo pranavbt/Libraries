@@ -241,6 +241,9 @@ export type Bot = {
 	tickInterval: number?, -- seconds between THIS bot's sense+plan steps (nil = every Brain
 	-- tick). Assignable at runtime -- this is the LOD lever: raise it for distant or
 	-- unimportant bots, clear it when they matter again.
+	onStep: ((bot: Bot, now: number, previous: number?) -> ())?, -- called once per planner
+	-- step, before its decision: the step's time and the last step's (nil on the first).
+	-- Assignable at runtime; must not yield. See ONSTEP in Planner.luau.
 
 	get: (self: Bot, key: string) -> any, -- read with personal -> group -> master fallthrough
 	set: (self: Bot, key: string, value: any) -> (), -- write to the personal board
@@ -264,6 +267,7 @@ export type BotParams = {
 	values: { [string]: any }?, -- initial personal blackboard values
 	sensors: { [string]: SensorSpec }?, -- personal sensors, keyed by the value they write
 	tickInterval: number?, -- seconds between this bot's steps (nil = every Brain tick)
+	onStep: ((bot: Bot, now: number, previous: number?) -> ())?, -- see Bot.onStep
 }
 
 -- A claimable token pool (Tokens.luau): at most `capacity` holders at once.
