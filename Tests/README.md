@@ -29,6 +29,9 @@ lune run Tests/tests/test-rebirth.luau           # the ladder + the trade       
 lune run Tests/tests/test-rebirth-client.luau    # its client state                35
 lune run Tests/tests/test-bots-blackboard.luau   # sensors + invalidate            30
 lune run Tests/tests/test-pathfinding-costs.luau # what PathAgent asks CreatePath  22
+lune run Tests/tests/test-pathfinding-broker.luau # one answer per request; drift  37
+lune run Tests/tests/test-pathfinding-nopath.luau # one search, then held off  16
+lune run Tests/tests/test-pathfinding-sync.luau # an answer that comes at once  3
 lune run Tests/tests/test-objectpool.luau        # instance reuse + cap policy     65
 lune run Tests/tests/test-zone-query.luau        # stateless geometry queries      44
 lune run Tests/tests/test-timesync.luau          # latency, and who names it       26

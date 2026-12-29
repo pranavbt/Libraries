@@ -272,6 +272,15 @@ rbx.Enum = {
 		OneAttachment = "OneAttachment",
 		TwoAttachment = "TwoAttachment",
 	},
+	-- The path agent's: compared by identity, so stable names are enough.
+	PathStatus = {
+		Success = "Success",
+		NoPath = "NoPath",
+	},
+	PathWaypointAction = {
+		Walk = "Walk",
+		Jump = "Jump",
+	},
 	PartType = {
 		Block = "Block",
 		Cylinder = "Cylinder",
@@ -786,6 +795,25 @@ local function makeInstance(class)
 			-- Containers so FindFirstChildOfClass/FindFirstChildWhichIsA can walk them, which
 			-- is how a rig locates the animator it should load tracks on.
 			local host = newContainer(class)
+			if class == "Humanoid" then
+				--[[
+					The properties and signals library code reads off a live humanoid. `Died` in
+					particular is connected by anything that tears rigs down, and a humanoid
+					without it is a shape the engine never produces.
+				]]
+				host.Health = 100
+				host.MaxHealth = 100
+				host.NameDisplayDistance = 100
+				host.HealthDisplayDistance = 100
+				host.WalkSpeed = 16
+				host.JumpPower = 50
+				local died, fireDied = makeSignal()
+				local healthChanged, fireHealthChanged = makeSignal()
+				host.Died = died
+				host.HealthChanged = healthChanged
+				host._fireDied = fireDied
+				host._fireHealthChanged = fireHealthChanged
+			end
 			if class == "Animator" then
 				--[[
 					LoadAnimation hands back a fake AnimationTrack that records what was asked of
@@ -1207,6 +1235,12 @@ function rbx.clearPathParams()
 	table.clear(pathParams)
 end
 
+-- How many times any Path's ComputeAsync ran: each is one engine search (a NoPath one costs the most).
+local pathComputes = 0
+function rbx.pathComputes()
+	return pathComputes
+end
+
 -- What a computed path should report back. Enough to drive an agent past construction.
 function rbx.setPathResult(status, waypoints)
 	pathStatus = status
@@ -1407,7 +1441,14 @@ rbx.game = {
 						GetWaypoints = function()
 							return pathWaypoints
 						end,
-						ComputeAsync = function() end,
+						-- Counted, and the path then reports whatever rbx.setPathResult last said.
+						-- It yields a frame first, as the engine's always does: a caller that
+						-- suspends until its answer arrives (PathAgent) relies on that.
+						ComputeAsync = function(self)
+							task.wait()
+							pathComputes += 1
+							self.Status = pathStatus
+						end,
 						Destroy = function() end,
 					}
 					function path.IsA(_, queried)

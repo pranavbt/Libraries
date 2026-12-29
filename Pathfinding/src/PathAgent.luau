@@ -21,7 +21,8 @@
 --
 -- Recompute triggers: the goal moves past a threshold (a chased enemy), a repath
 -- timer elapses (dynamic obstacles / being stuck), or the path fails (then a
--- straight-line MoveTo fallback). While parked at the destination it SLEEPS --
+-- straight-line MoveTo fallback, and no new search for a while: a failed search is
+-- the costliest kind, see Options.noPathRetry). While parked at the destination it SLEEPS --
 -- no computes, no polling -- so holding a post is free. Every risky call is
 -- guarded so a body that dies mid-path can't error the loop.
 
@@ -61,6 +62,19 @@ export type Options = {
 	waypointSpacingMin: number?, -- finest spacing after adaptive halving (default 4)
 	stuckProgress: number?, -- studs moved to still count as progressing (default 2)
 	straightLineMax: number?, -- on NoPath, only straight-line to a goal within this range (default 24)
+	--[[
+		After a computation finds no path, how long before this agent asks again (default 1).
+		A NoPath is the pathfinder's WORST case: it gives up only after searching everything
+		reachable from the start, which on a big map takes ~100 ms of the engine's pathfinding
+		thread (a found path: a few ms). Asking again every few tenths of a second for the same
+		unreachable goal kept that thread busy with searches that could only fail, and every
+		other agent's real path waited behind them. So after a NoPath the agent asks NOTHING
+		for this long; the SAME goal from the SAME place (both within repathThreshold of the
+		failed search) waits double that after each further failure, up to noPathRetryMax.
+		The goal or the body moving past repathThreshold, or a path found, ends the doubling.
+	]]
+	noPathRetry: number?,
+	noPathRetryMax: number?, -- the longest the same failed goal waits between searches (default 8)
 	-- Queue priority for this agent's path computations; higher runs sooner when
 	-- the broker is saturated (default 0). Give fleeing/reacting agents a lift
 	-- over patrollers. See Paths.luau.
@@ -87,6 +101,8 @@ type Resolved = {
 	waypointSpacingMin: number,
 	stuckProgress: number,
 	straightLineMax: number,
+	noPathRetry: number,
+	noPathRetryMax: number,
 	priority: number,
 	debug: boolean,
 }
@@ -122,6 +138,8 @@ local function resolve(options: Options?): Resolved
 		waypointSpacingMin = given.waypointSpacingMin or 4,
 		stuckProgress = given.stuckProgress or 2,
 		straightLineMax = given.straightLineMax or 24,
+		noPathRetry = given.noPathRetry or 1,
+		noPathRetryMax = given.noPathRetryMax or 8,
 		priority = given.priority or 0,
 		debug = if given.debug == nil then false else given.debug,
 	}
@@ -302,11 +320,32 @@ function PathAgent.new(humanoid: Humanoid, root: BasePart, options: Options?): P
 		end
 	end
 
-	-- The in-flight broker request, if any. SetGoal cancels it when the goal
-	-- moves: a queued request then never runs, and one already computing has its
+	-- The in-flight broker request, if any, and the goal it is computing a path to.
+	-- SetGoal cancels it once the goal has moved past repathThreshold from that
+	-- goal: a queued request then never runs, and one already computing has its
 	-- result discarded rather than walked to (see Paths.luau).
 	local pending: Paths.Handle? = nil
 	local pendingResult: Paths.Result? = nil
+	local computingFor: Vector3? = nil
+
+	-- THE LAST NO PATH (see Options.noPathRetry): the goal it was for, where the body stood,
+	-- how many times in a row that goal failed from there, and the clocks that hold the next
+	-- search back. Agent state, not the loop's: Stop and then SetGoal on the same unreachable
+	-- spot (a brain re-picking it) must not buy a fresh search.
+	local failedGoal: Vector3? = nil
+	local failedFrom: Vector3? = nil
+	local failedCount = 0
+	local askNothingUntil = 0 -- after any NoPath: no search at all before this
+	local sameGoalUntil = 0 -- the same goal from the same place: not before this
+
+	-- Is this the goal (from this place) that last found no path?
+	local function sameAsFailed(goal: Vector3): boolean
+		local fg, ff = failedGoal, failedFrom
+		return fg ~= nil
+			and ff ~= nil
+			and (goal - fg).Magnitude <= opts.repathThreshold
+			and (root.Position - ff).Magnitude <= opts.repathThreshold
+	end
 
 	-- Ask the broker for a path and suspend until it answers. Returns the result,
 	-- or nil if the agent was destroyed while waiting.
@@ -316,8 +355,16 @@ function PathAgent.new(humanoid: Humanoid, root: BasePart, options: Options?): P
 	-- what lets a voxel or grid pathfinder share the same queue.
 	local function computePath(from: Vector3, to: Vector3): Paths.Result?
 		pendingResult = nil
+		computingFor = to
 		local thread = coroutine.running()
-		pending = Paths.request({
+		--[[
+			The answer can come before this thread waits for it: a free broker computes at once, and
+			ComputeAsync returns without yielding for a goal it can refuse on sight. Resuming a thread
+			that isn't suspended errors, and the yield below would then never end: the agent froze for
+			good, still reporting Computing.
+		]]
+		local answered, waiting = false, false
+		local request = Paths.request({
 			priority = opts.priority,
 			compute = function(): PathComputation?
 				path:ComputeAsync(from, to)
@@ -330,10 +377,18 @@ function PathAgent.new(humanoid: Humanoid, root: BasePart, options: Options?): P
 			onComplete = function(result)
 				pendingResult = result
 				pending = nil
-				task.spawn(thread)
+				computingFor = nil
+				answered = true
+				if waiting then
+					task.spawn(thread)
+				end
 			end,
 		})
-		coroutine.yield()
+		if not answered then
+			pending = request
+			waiting = true
+			coroutine.yield()
+		end
 		return pendingResult
 	end
 
@@ -356,7 +411,29 @@ function PathAgent.new(humanoid: Humanoid, root: BasePart, options: Options?): P
 				continue
 			end
 
-			local result = computePath(root.Position, goal)
+			-- NO PATH LAST TIME: don't ask again yet (Options.noPathRetry). The same goal keeps
+			-- the answer it had -- Unreachable, or the short nudge toward a near one -- so a
+			-- brain re-setting it sees that rather than a Computing that never ends. Any other
+			-- goal reports Computing until the hold lifts. Polled, not slept: the body can be
+			-- pushed off the spot it failed from, and that is worth a fresh search.
+			if failedGoal then
+				local now = os.clock()
+				local same = sameAsFailed(goal)
+				if same and now < sameGoalUntil then
+					fallbackMove(goal)
+					task.wait(math.min(0.25, sameGoalUntil - now))
+					continue
+				elseif now < askNothingUntil then
+					if same then
+						fallbackMove(goal)
+					end
+					task.wait(math.min(0.25, askNothingUntil - now))
+					continue
+				end
+			end
+
+			local from = root.Position
+			local result = computePath(from, goal)
 			if not running then
 				break
 			end
@@ -402,10 +479,27 @@ function PathAgent.new(humanoid: Humanoid, root: BasePart, options: Options?): P
 							.. ` | start={tostring(root.Position)} goal={tostring(goal)}`
 					)
 				end
+				-- Remember it, so the next search waits (see the hold above the compute).
+				local now = os.clock()
+				local fg, ff = failedGoal, failedFrom
+				if
+					fg ~= nil
+					and ff ~= nil
+					and (goal - fg).Magnitude <= opts.repathThreshold
+					and (from - ff).Magnitude <= opts.repathThreshold
+				then
+					failedCount += 1
+				else
+					failedCount = 1
+				end
+				failedGoal = goal
+				failedFrom = from
+				askNothingUntil = now + opts.noPathRetry
+				sameGoalUntil = now + math.min(opts.noPathRetryMax, opts.noPathRetry * 2 ^ (failedCount - 1))
 				fallbackMove(goal) -- no full path (e.g. NoPath): nudge if close, else hold
-				task.wait(0.4)
 				continue
 			end
+			failedGoal, failedFrom, failedCount = nil, nil, 0 -- a path: the next NoPath starts over
 
 			-- A usable path: report Moving -- unless we're flagged Stuck, which only
 			-- real progress (below) or a new goal may clear.
@@ -480,7 +574,14 @@ function PathAgent.new(humanoid: Humanoid, root: BasePart, options: Options?): P
 		-- re-set, e.g. the per-tick march, keeps any finer spacing it adapted to).
 		if position and (not previous or (position - previous).Magnitude > opts.repathThreshold) then
 			resetSpacing()
-			status = "Computing" -- report Computing until the next compute lands
+			if sameAsFailed(position) and os.clock() < sameGoalUntil then
+				-- The goal that last found no path, still held (Options.noPathRetry): no search is
+				-- coming yet, so it keeps that answer NOW -- the loop may be mid-wait, and a caller
+				-- polling straight after SetGoal must not read Computing for a goal known unreachable.
+				fallbackMove(position)
+			else
+				status = "Computing" -- report Computing until the next compute lands
+			end
 		end
 		desiredGoal = position
 
@@ -493,11 +594,22 @@ function PathAgent.new(humanoid: Humanoid, root: BasePart, options: Options?): P
 			return
 		end
 
-		-- The in-flight computation is now for the wrong place. Cancelling it
-		-- means a queued request never runs at all, and one already computing has
-		-- its result discarded instead of walked to.
+		--[[
+			The in-flight computation is for the wrong place only once the goal has drifted
+			past repathThreshold from the goal it is computing to -- the same drift the walk
+			itself tolerates before it repaths (goalDrifted). Cancelling means a queued request
+			never runs at all, and one already computing has its result discarded instead of
+			walked to.
+
+			It used to cancel on ANY move. A chaser re-setting a target that shuffles a stud a
+			tick then cancelled every tick and re-queued at the back of the broker each time,
+			losing the age that is its only protection against starvation: under load it never
+			got a path at all. Now a near-enough computation finishes, the walk starts, and the
+			walk's own drift check takes over.
+		]]
 		local inFlight = pending
-		if inFlight then
+		local target = computingFor
+		if inFlight and (position == nil or target == nil or (position - target).Magnitude > opts.repathThreshold) then
 			inFlight:cancel()
 		end
 		wake() -- a sleeping agent has somewhere to be
